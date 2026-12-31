@@ -22,7 +22,7 @@
 
 #define TAG "Application"
 
-Application::Application() : notify_player_(audio_service_) {
+Application::Application() : notify_player_(audio_service_), music_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
 #if CONFIG_USE_DEVICE_AEC && CONFIG_USE_SERVER_AEC
@@ -75,6 +75,7 @@ Application::Application() : notify_player_(audio_service_) {
 
 Application::~Application() {
     notify_player_.Stop();
+    music_player_.Stop();
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
@@ -131,6 +132,7 @@ void Application::Initialize() {
     };
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
+        music_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
     audio_service_.SetCallbacks(callbacks);
     audio_service_.SetLocalCommandsActive(IsLocalVoiceCommandState(GetDeviceState()));
@@ -662,6 +664,13 @@ void Application::InitializeProtocol() {
 
     protocol_->OnAudioChannelClosed([this, &board]() {
         CancelTts();
+        if (GetDeviceState() == kDeviceStateNotifying && music_player_.IsActive()) {
+            // The server can end a session on its own (idle timeout, goodbye). Local music
+            // playback is still using the speaker and its HTTP stream needs PERFORMANCE
+            // power save, so channel teardown must not drop it back to idle.
+            ESP_LOGI(TAG, "Ignoring audio channel close during music playback");
+            return;
+        }
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
@@ -783,8 +792,13 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    Schedule([this, display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        if (GetDeviceState() == kDeviceStateNotifying && music_player_.IsActive()) {
+                            // Keep the song title / lyric on screen instead of the spoken
+                            // confirmation that follows the music tool call.
+                            return;
+                        }
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -1041,6 +1055,7 @@ void Application::HandlePlaybackDrainedEvent() {
     }
     if (audio_service_.IsPlaybackIdle()) {
         notify_player_.OnPlaybackDrained();
+        music_player_.OnPlaybackDrained();
     }
     // Deferred listening start (auto mode): the playback queue has
     // drained, so it is now safe to enable voice processing.
@@ -1429,7 +1444,7 @@ void Application::ConfigureWakeWordForListening() {
 }
 
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
-    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy() || music_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
         return;
     }
@@ -1476,6 +1491,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
 void Application::StopNotification() {
     notify_player_.Stop();
+    music_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
     board.GetDisplay()->SetChatMessage("assistant", "");
@@ -1491,6 +1507,111 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
+    StopNotification();
+}
+
+bool Application::PlayMusic(const std::string& keyword) {
+    if (keyword.empty()) {
+        return false;
+    }
+
+    // The MCP tool is usually called mid-conversation: when the server invokes it the
+    // device is still listening (or already speaking), never idle. Stop the current turn
+    // first so local playback can take over.
+    auto state = GetDeviceState();
+    if (state == kDeviceStateNotifying) {
+        if (!music_player_.IsActive()) {
+            ESP_LOGW(TAG, "Ignoring music request while a notification is playing");
+            return false;
+        }
+        // Replace the song that is currently playing.
+        StopNotification();
+        for (int i = 0; i < 15 && music_player_.IsBusy(); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    } else if (state != kDeviceStateIdle) {
+        if (state != kDeviceStateListening && state != kDeviceStateSpeaking) {
+            ESP_LOGW(TAG, "Ignoring music request in state %d", static_cast<int>(state));
+            return false;
+        }
+        if (state == kDeviceStateSpeaking) {
+            AbortSpeaking(kAbortReasonNone);
+        }
+        CancelTts();
+        if (!SetDeviceState(kDeviceStateIdle)) {
+            ESP_LOGW(TAG, "Failed to stop current activity for music playback");
+            return false;
+        }
+    }
+
+    if (notify_player_.IsBusy() || music_player_.IsBusy()) {
+        ESP_LOGW(TAG, "Ignoring music request while device is busy");
+        return false;
+    }
+
+    auto& board = Board::GetInstance();
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+    audio_service_.ReleaseWakeWordResources();
+    while (audio_service_.PopPacketFromSendQueue()) {
+        // Discard microphone audio left over from a previous conversation.
+    }
+
+    if (!SetDeviceState(kDeviceStateNotifying)) {
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        return false;
+    }
+
+    audio_service_.ResetDecoder();
+    uint32_t playback_id = ++notification_playback_id_;
+    if (playback_id == 0) {
+        playback_id = ++notification_playback_id_;
+    }
+    music_playback_id_ = playback_id;
+
+    bool started = music_player_.Start(
+        keyword, playback_id,
+        [this](uint32_t id, const std::string& text) {
+            Schedule([this, id, text]() {
+                if (GetDeviceState() == kDeviceStateNotifying && music_playback_id_ == id) {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display != nullptr) {
+                        display->SetChatMessage("assistant", text.c_str());
+                    }
+                }
+            });
+        },
+        [this](uint32_t id, bool success) {
+            Schedule([this, id, success]() { HandleMusicFinished(id, success); });
+        });
+
+    if (!started) {
+        ESP_LOGE(TAG, "Failed to start music playback");
+        StopNotification();
+        return false;
+    }
+    return true;
+}
+
+void Application::StopMusic() {
+    if (GetDeviceState() == kDeviceStateNotifying && music_player_.IsActive()) {
+        StopNotification();
+    }
+}
+
+void Application::HandleMusicFinished(uint32_t playback_id, bool success) {
+    if (GetDeviceState() != kDeviceStateNotifying || music_playback_id_ != playback_id) {
+        return;
+    }
+    ESP_LOGI(TAG, "Music playback %lu %s", static_cast<unsigned long>(playback_id),
+             success ? "completed" : "failed");
+    if (!success) {
+        auto display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            display->ShowNotification("播放失败", 3000);
+        }
+    }
     StopNotification();
 }
 

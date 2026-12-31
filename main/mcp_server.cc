@@ -450,8 +450,10 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
     Application::GetInstance().Schedule([this, context = std::move(context), tool = std::move(tool),
                                          arguments = std::move(arguments),
                                          response_sender = std::move(response_sender)]() {
+        ESP_LOGI(TAG, "Tool call: %s", tool->name().c_str());
         auto result = tool->Call(arguments, context);
         if (!result) {
+            ESP_LOGW(TAG, "Tool %s failed: %s", tool->name().c_str(), result.error().c_str());
             if (context.modern) {
                 std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
                 error += JsonString(result.error().c_str());
@@ -462,6 +464,7 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
             }
             return;
         }
+        ESP_LOGI(TAG, "Tool %s -> %.96s", tool->name().c_str(), result->c_str());
         ReplyResult(context, *result, response_sender);
     });
 }

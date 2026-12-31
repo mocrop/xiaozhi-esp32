@@ -263,6 +263,29 @@ void McpServer::AddCommonTools() {
                 return true;
             });
 
+    AddTool("self.music.play",
+            "【点歌/播放音乐专用】只要用户想听歌、点歌，说“播放/来一首/放一首/想听 + 歌名”或类似意思，"
+            "就必须立即调用本工具，不要调用 search_music 或其他搜索工具。"
+            "本工具会自己联网搜索歌曲、获取音频和歌词，并在设备扬声器上直接播放、屏幕上同步显示歌词。"
+            "参数 name 填歌名（可以带上歌手，如“无赖 郑中基”）。"
+            "返回 true 表示已经开始搜索并播放，此时请直接回复“好的，正在为你播放”，"
+            "不要说找不到歌曲；即使别的搜索方式没有结果，也必须先调用本工具试一次。",
+            PropertyList({Property("name", kPropertyTypeString).SetMaxLength(128)}),
+            [](const PropertyList& properties) -> ReturnValue {
+                auto name = properties["name"].value<std::string>();
+                if (name.empty()) {
+                    return false;
+                }
+                return Application::GetInstance().PlayMusic(name);
+            });
+
+    AddTool("self.music.stop", "Stop the song that is currently playing on this device.",
+            PropertyList(), [](const PropertyList& properties) -> ReturnValue {
+                (void)properties;
+                Application::GetInstance().StopMusic();
+                return true;
+            });
+
     auto backlight = board.GetBacklight();
     if (backlight) {
         AddTool("self.screen.set_brightness", "Set the brightness of the screen.",

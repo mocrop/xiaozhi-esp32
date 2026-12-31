@@ -22,6 +22,7 @@
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "notify/notify_player.h"
+#include "music/music_player.h"
 
 // Main event bits
 #define MAIN_EVENT_SCHEDULE             (1 << 0)
@@ -125,6 +126,13 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+
+    /**
+     * Play a song by keyword on the local speaker with synchronized lyrics.
+     * Must be called from the main task (e.g. MCP tool callbacks).
+     */
+    bool PlayMusic(const std::string& keyword);
+    void StopMusic();
     
     /**
      * Reset protocol resources (thread-safe)
@@ -155,7 +163,9 @@ private:
     std::string startup_wake_word_hint_message_;
     AudioService audio_service_;
     NotifyPlayer notify_player_;
+    MusicPlayer music_player_;
     uint32_t notification_playback_id_ = 0;
+    uint32_t music_playback_id_ = 0;
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
@@ -215,6 +225,7 @@ private:
     void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
     void StopNotification();
     void HandleNotificationFinished(uint32_t playback_id, bool success);
+    void HandleMusicFinished(uint32_t playback_id, bool success);
 
     // Activation task (runs in background)
     void ActivationTask();
